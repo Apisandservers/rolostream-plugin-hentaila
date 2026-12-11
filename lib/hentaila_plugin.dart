@@ -82,14 +82,45 @@ class HentailaPlugin {
     _dio.interceptors.add(CookieManager(_cookieJar));
   }
 
+  // ----------------------------------------------------------
+  // HELPERS
+  // ----------------------------------------------------------
+
   Map<String, dynamic>? _extractSveltekitData(String html) {
-    final match = RegExp(
-      r'data:\s*\[null,([\s\S]*?)\],\s*form:',
-    ).firstMatch(html);
-    if (match == null) return null;
+    final startIdx = html.indexOf('kit.start(app, element, {');
+    if (startIdx == -1) return null;
+
+    final sub = html.substring(startIdx);
+    final dataStart = sub.indexOf('data: [null,');
+    final dataEnd = sub.indexOf('form:', dataStart);
+
+    if (dataStart == -1 || dataEnd == -1) return null;
+
+    String rawJson = sub.substring(dataStart + 12, dataEnd).trim();
+    if (rawJson.endsWith(',')) {
+      rawJson = rawJson.substring(0, rawJson.length - 1);
+    }
+
+    String fixedJson = rawJson.replaceAllMapped(
+      RegExp(r'([{,])\s*([a-zA-Z0-9_]+)\s*:'),
+      (match) => '${match.group(1)}"${match.group(2)}":',
+    );
+
+    fixedJson = fixedJson.replaceAll(RegExp(r'\(function\(a\)\{.*?\}\(\{\}\)\)'), '');
+    fixedJson = fixedJson.replaceAll('void 0', 'null');
+    fixedJson = fixedJson.replaceAll(RegExp(r',\s*\]'), ']');
+    fixedJson = fixedJson.replaceAll(RegExp(r',\s*\}'), '}');
+    fixedJson = fixedJson.replaceAll(RegExp(r',\s*,'), ',');
+
+    String cleanJson = fixedJson.trim();
+    while (cleanJson.endsWith(']')) {
+      cleanJson = cleanJson.substring(0, cleanJson.length - 1).trim();
+    }
+
+    final fullJsonStr = '[null, $cleanJson]';
+
     try {
-      final raw = '[null,${match.group(1)}]';
-      final decoded = jsonDecode(raw) as List;
+      final decoded = jsonDecode(fullJsonStr) as List;
       for (var i = decoded.length - 1; i >= 0; i--) {
         final item = decoded[i];
         if (item is Map && item['type'] == 'data' && item['data'] is Map) {
@@ -124,27 +155,45 @@ class HentailaPlugin {
     return input.split('/').first;
   }
 
+  // ----------------------------------------------------------
+  // 1. BÚSQUEDA (Por HTML, mucho más seguro)
+  // ----------------------------------------------------------
   Future<List<AnimeResult>> search(String query) async {
     if (query.trim().isEmpty) return [];
     try {
       final uri = Uri.parse('$_baseUrl/catalogo').replace(queryParameters: {'search': query});
       final res = await _dio.get<String>(uri.toString(), options: Options(responseType: ResponseType.plain));
-      final json = _extractSveltekitData(res.data ?? '');
-      if (json == null) return [];
-      final results = json['results'] as List? ?? [];
-      return results.map((e) {
-        final slug = e['slug'] as String? ?? '';
-        return AnimeResult(
-          nombre: e['title'] as String? ?? '',
-          url: '$_baseUrl/media/$slug',
-          imagen: _coverUrl(e['id']),
-        );
-      }).toList();
+      
+      final document = html_parser.parse(res.data ?? '');
+      final articles = document.querySelectorAll('article.group\\/item');
+      final out = <AnimeResult>[];
+      
+      for (final article in articles) {
+        final link = article.querySelector('a[href^="/media/"]');
+        if (link == null) continue;
+        final href = link.attributes['href'] ?? '';
+        final h3 = article.querySelector('h3');
+        final titulo = h3?.text.trim() ?? '';
+        final img = article.querySelector('img[src*="/covers/"]');
+        final imagen = img?.attributes['src'] ?? '';
+        
+        if (titulo.isNotEmpty && href.isNotEmpty) {
+          out.add(AnimeResult(
+            nombre: titulo,
+            url: '$_baseUrl$href',
+            imagen: imagen,
+          ));
+        }
+      }
+      return out;
     } catch (_) {
       return [];
     }
   }
 
+  // ----------------------------------------------------------
+  // 2. DETALLE (Por JSON corregido)
+  // ----------------------------------------------------------
   Future<AnimeDetail> getAnime(String slug) async {
     final cleanSlug = _extractSlug(slug);
     final res = await _dio.get<String>('$_baseUrl/media/$cleanSlug', options: Options(responseType: ResponseType.plain));
@@ -176,6 +225,9 @@ class HentailaPlugin {
     );
   }
 
+  // ----------------------------------------------------------
+  // 3. SERVIDORES (Por JSON corregido)
+  // ----------------------------------------------------------
   Future<List<VideoServer>> getServers(String slug, int numero) async {
     final cleanSlug = _extractSlug(slug);
     final res = await _dio.get<String>('$_baseUrl/media/$cleanSlug/$numero', options: Options(responseType: ResponseType.plain));
@@ -196,6 +248,9 @@ class HentailaPlugin {
     return servers;
   }
 
+  // ----------------------------------------------------------
+  // 4. EPISODIOS RECIENTES (HTML)
+  // ----------------------------------------------------------
   Future<List<RecentEpisode>> getLatestEpisodes() async {
     final res = await _dio.get<String>('$_baseUrl/hub', options: Options(responseType: ResponseType.plain));
     final doc = html_parser.parse(res.data ?? '');
@@ -219,6 +274,9 @@ class HentailaPlugin {
     return out;
   }
 
+  // ----------------------------------------------------------
+  // 5. SERIES RECIENTES (HTML)
+  // ----------------------------------------------------------
   Future<List<RecentSerie>> getRecentSeries() async {
     final res = await _dio.get<String>('$_baseUrl/hub', options: Options(responseType: ResponseType.plain));
     final doc = html_parser.parse(res.data ?? '');
@@ -238,6 +296,9 @@ class HentailaPlugin {
     return out;
   }
 
+  // ----------------------------------------------------------
+  // 6. EN EMISIÓN (Por JSON corregido)
+  // ----------------------------------------------------------
   Future<List<AiringAnime>> getAiringAnimes({int page = 1}) async {
     final uri = Uri.parse('$_baseUrl/catalogo').replace(queryParameters: {'status': '2', if (page > 1) 'page': page.toString()});
     final res = await _dio.get<String>(uri.toString(), options: Options(responseType: ResponseType.plain));
@@ -258,6 +319,9 @@ class HentailaPlugin {
     }).toList();
   }
 
+  // ----------------------------------------------------------
+  // 7. FILTROS (Por JSON corregido)
+  // ----------------------------------------------------------
   Future<List<FilterAnime>> getAnimesByFilter({
     String genero = 'false',
     String fecha = 'false',
