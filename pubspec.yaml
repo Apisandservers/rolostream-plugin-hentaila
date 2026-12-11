@@ -1,0 +1,17 @@
+name: hentaila_plugin
+description: Plugin de HentaiLA para RoloStream (contenido adulto 18+).
+version: 1.0.0
+publish_to: 'none'
+
+environment:
+  sdk: '>=3.0.0 <4.0.0'
+
+dependencies:
+  dio: ^5.7.0
+  cookie_jar: ^4.0.8
+  dio_cookie_manager: ^3.1.1
+  html: ^0.15.4
+  rolostream_core:
+    git:
+      url: https://github.com/Pelisecno/rolostream_core
+      ref: main
