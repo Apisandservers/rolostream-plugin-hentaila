@@ -13,5 +13,5 @@ dependencies:
   html: ^0.15.4
   rolostream_core:
     git:
-      url: https://github.com/Pelisecno/rolostream_core
+      url: https://github.com/PelisEcno/rolostream_core
       ref: main
