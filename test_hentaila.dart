@@ -1,357 +1,150 @@
-import 'dart:convert';
 import 'package:dio/dio.dart';
-import 'package:cookie_jar/cookie_jar.dart';
-import 'package:dio_cookie_manager/dio_cookie_manager.dart';
 import 'package:html/parser.dart' as html_parser;
+import 'dart:convert';
 
 // ============================================================
-// MODELOS
+// LÓGICA DE EXTRACCIÓN BLINDADA
 // ============================================================
+Map<String, dynamic>? extraerJsonSvelte(String html) {
+  final startIdx = html.indexOf('kit.start(app, element, {');
+  if (startIdx == -1) return null;
 
-class AnimeResult {
-  final String nombre, url, imagen;
-  AnimeResult({required this.nombre, required this.url, required this.imagen});
-}
+  final sub = html.substring(startIdx);
+  final dataStart = sub.indexOf('data: [null,');
+  final dataEnd = sub.indexOf('form:', dataStart);
 
-class Episode {
-  final int numero;
-  final String url, titulo;
-  Episode({required this.numero, required this.url, required this.titulo});
-}
+  if (dataStart == -1 || dataEnd == -1) return null;
 
-class AnimeDetail {
-  final String titulo, sinopsis, imagen, estado;
-  final List<String> generos;
-  final List<Episode> episodios;
-  AnimeDetail({
-    required this.titulo, required this.sinopsis, required this.imagen,
-    required this.estado, required this.generos, required this.episodios,
-  });
-}
-
-class VideoServer {
-  final String nombre, url;
-  VideoServer({required this.nombre, required this.url});
-}
-
-class RecentEpisode {
-  final String titulo, url, imagen, fecha;
-  RecentEpisode({required this.titulo, required this.url, required this.imagen, required this.fecha});
-}
-
-class RecentSerie {
-  final String titulo, url, imagen;
-  RecentSerie({required this.titulo, required this.url, required this.imagen});
-}
-
-class AiringAnime {
-  final String titulo, url, imagen, tipo, anio;
-  AiringAnime({required this.titulo, required this.url, required this.imagen, required this.tipo, required this.anio});
-}
-
-class FilterAnime {
-  final String titulo, url, imagen, tipo, anio;
-  FilterAnime({required this.titulo, required this.url, required this.imagen, required this.tipo, required this.anio});
-}
-
-// ============================================================
-// PLUGIN
-// ============================================================
-
-class HentailaPlugin {
-  static const String _baseUrl = 'https://hentaila.com';
-  static const String _cdnUrl = 'https://cdn.hentaila.com';
-  static const String _userAgent =
-      'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 '
-      '(KHTML, like Gecko) Chrome/156.0.0.0 Safari/537.36';
-
-  late final Dio _dio;
-  late final CookieJar _cookieJar;
-
-  HentailaPlugin() {
-    _cookieJar = CookieJar();
-    _dio = Dio(BaseOptions(
-      headers: {
-        'User-Agent': _userAgent,
-        'Accept-Language': 'es-ES,es;q=0.9,en;q=0.8',
-        'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
-      },
-      followRedirects: true,
-      validateStatus: (s) => s != null && s < 500,
-    ));
-    _dio.interceptors.add(CookieManager(_cookieJar));
+  String rawJson = sub.substring(dataStart + 12, dataEnd).trim();
+  if (rawJson.endsWith(',')) {
+    rawJson = rawJson.substring(0, rawJson.length - 1);
   }
 
-  // ----------------------------------------------------------
-  // HELPERS
-  // ----------------------------------------------------------
+  String fixedJson = rawJson.replaceAllMapped(
+    RegExp(r'([{,])\s*([a-zA-Z0-9_]+)\s*:'),
+    (match) => '${match.group(1)}"${match.group(2)}":',
+  );
 
-  Map<String, dynamic>? _extractSveltekitData(String html) {
+  fixedJson = fixedJson.replaceAll(RegExp(r'\(function\(a\)\{.*?\}\(\{\}\)\)'), '');
+  fixedJson = fixedJson.replaceAll('void 0', 'null');
+  fixedJson = fixedJson.replaceAll(RegExp(r',\s*\]'), ']');
+  fixedJson = fixedJson.replaceAll(RegExp(r',\s*\}'), '}');
+  fixedJson = fixedJson.replaceAll(RegExp(r',\s*,'), ',');
+
+  String cleanJson = fixedJson.trim();
+  while (cleanJson.endsWith(']')) {
+    cleanJson = cleanJson.substring(0, cleanJson.length - 1).trim();
+  }
+
+  final fullJsonStr = '[null, $cleanJson]';
+
+  try {
+    final decoded = jsonDecode(fullJsonStr) as List;
+    for (var i = decoded.length - 1; i >= 0; i--) {
+      final item = decoded[i];
+      if (item is Map && item['type'] == 'data' && item['data'] is Map) {
+        return item['data'] as Map<String, dynamic>;
+      }
+    }
+  } catch (e) {
+    print("⚠️ Error parseando JSON: $e");
+  }
+  return null;
+}
+
+void main() async {
+  print('--- INICIANDO PRUEBAS DE HENTAILA ---');
+  
+  final dio = Dio(BaseOptions(
+    headers: {
+      'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/156.0.0.0 Safari/537.36',
+      'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+    },
+    validateStatus: (s) => s != null && s < 500,
+  ));
+
+  // 1. PRUEBA DE BÚSQUEDA (HTML PARSING)
+  print('\n[1] Probando BÚSQUEDA ("shachiku")...');
+  try {
+    final res = await dio.get<String>('https://hentaila.com/catalogo?search=shachiku');
+    final html = res.data ?? '';
+    
+    final document = html_parser.parse(html);
+    final articles = document.querySelectorAll('article.group\\/item');
+    
+    print('✅ Búsqueda exitosa. Resultados: ${articles.length}');
+    if (articles.isNotEmpty) {
+      final first = articles.first;
+      final title = first.querySelector('h3')?.text.trim();
+      final link = first.querySelector('a[href^="/media/"]')?.attributes['href'];
+      print(' - Título: $title');
+      print(' - Link: $link');
+    }
+  } catch (e) {
+    print('❌ Error en búsqueda: $e');
+  }
+
+  // 2. PRUEBA DE DETALLE DEL ANIME (Shachiku)
+  print('\n[2] Probando DETALLE ("shachiku-cinderella")...');
+  try {
+    final res = await dio.get<String>('https://hentaila.com/media/shachiku-cinderella');
+    final data = extraerJsonSvelte(res.data ?? '');
+    if (data != null && data.containsKey('media')) {
+      final media = data['media'];
+      print('✅ Detalle exitoso:');
+      print(' - Título: ${media['title']}');
+      print(' - Episodios: ${(media['episodes'] as List).length}');
+    } else {
+      print('❌ No se pudo extraer la info del anime.');
+    }
+  } catch (e) {
+    print('❌ Error de red en detalle: $e');
+  }
+
+  // 3. PRUEBA DE SERVIDORES (Shachiku)
+  print('\n[3] Probando SERVIDORES ("shachiku-cinderella", ep 1)...');
+  try {
+    final res = await dio.get<String>('https://hentaila.com/media/shachiku-cinderella/1');
+    final data = extraerJsonSvelte(res.data ?? '');
+    if (data != null && data.containsKey('embeds')) {
+      final embeds = data['embeds'];
+      final servers = embeds['SUB'] as List? ?? [];
+      print('✅ Servidores encontrados: ${servers.length}');
+    } else {
+      print('❌ No se encontraron servidores.');
+    }
+  } catch (e) {
+    print('❌ Error de red en servidores: $e');
+  }
+
+  // 4. PRUEBA DE DETALLE ESPECÍFICO (Natsuzuma) - EL PROBLEMA
+  print('\n[4] Probando DETALLE de "natsuzuma"...');
+  try {
+    final res = await dio.get<String>('https://hentaila.com/media/natsuzuma');
+    final html = res.data ?? '';
+    
+    print('Tamaño del HTML: ${html.length}');
+    print('¿Tiene kit.start? -> ${html.contains('kit.start')}');
+    print('¿Tiene data: [null,? -> ${html.contains('data: [null,')}');
+    print('¿Tiene form:? -> ${html.contains('form:')}');
+    
     final startIdx = html.indexOf('kit.start(app, element, {');
-    if (startIdx == -1) return null;
-
-    final sub = html.substring(startIdx);
-    final dataStart = sub.indexOf('data: [null,');
-    final dataEnd = sub.indexOf('form:', dataStart);
-
-    if (dataStart == -1 || dataEnd == -1) return null;
-
-    String rawJson = sub.substring(dataStart + 12, dataEnd).trim();
-    if (rawJson.endsWith(',')) {
-      rawJson = rawJson.substring(0, rawJson.length - 1);
-    }
-
-    String fixedJson = rawJson.replaceAllMapped(
-      RegExp(r'([{,])\s*([a-zA-Z0-9_]+)\s*:'),
-      (match) => '${match.group(1)}"${match.group(2)}":',
-    );
-
-    fixedJson = fixedJson.replaceAll(RegExp(r'\(function\(a\)\{.*?\}\(\{\}\)\)'), '');
-    fixedJson = fixedJson.replaceAll('void 0', 'null');
-    fixedJson = fixedJson.replaceAll(RegExp(r',\s*\]'), ']');
-    fixedJson = fixedJson.replaceAll(RegExp(r',\s*\}'), '}');
-    fixedJson = fixedJson.replaceAll(RegExp(r',\s*,'), ',');
-
-    String cleanJson = fixedJson.trim();
-    while (cleanJson.endsWith(']')) {
-      cleanJson = cleanJson.substring(0, cleanJson.length - 1).trim();
-    }
-
-    final fullJsonStr = '[null, $cleanJson]';
-
-    try {
-      final decoded = jsonDecode(fullJsonStr) as List;
-      for (var i = decoded.length - 1; i >= 0; i--) {
-        final item = decoded[i];
-        if (item is Map && item['type'] == 'data' && item['data'] is Map) {
-          return item['data'] as Map<String, dynamic>;
-        }
+    if (startIdx != -1) {
+      final sub = html.substring(startIdx);
+      final dataStart = sub.indexOf('data: [null,');
+      if (dataStart != -1) {
+        print('\n--- FRAGMENTO DEL JSON ---');
+        print(sub.substring(dataStart, dataStart + 200));
+      } else {
+        print('\n--- FRAGMENTO DEL SCRIPT (sin data: [null,) ---');
+        print(sub.substring(0, 300));
       }
-    } catch (_) {}
-    return null;
-  }
-
-  String _coverUrl(dynamic id) {
-    if (id == null) return '';
-    final s = id.toString();
-    return s.isEmpty ? '' : '$_cdnUrl/covers/$s.jpg';
-  }
-
-  String _mapStatus(dynamic status) {
-    switch (status) {
-      case 1: return 'Finalizado';
-      case 2: return 'En emisión';
-      case 3: return 'Próximamente';
-      default: return '';
+    } else {
+      print('❌ No se encontró kit.start. ¿El sitio bloqueó la petición?');
     }
+  } catch (e) {
+    print('❌ Error de red en natsuzuma: $e');
   }
 
-  String _extractSlug(String input) {
-    if (input.startsWith('http')) {
-      final segs = Uri.parse(input).pathSegments.where((s) => s.isNotEmpty).toList();
-      if (segs.length >= 2 && segs[0] == 'media') return segs[1];
-      return segs.isEmpty ? input : segs.last;
-    }
-    return input.split('/').first;
-  }
-
-  // ----------------------------------------------------------
-  // 1. BÚSQUEDA (Por HTML, mucho más seguro)
-  // ----------------------------------------------------------
-  Future<List<AnimeResult>> search(String query) async {
-    if (query.trim().isEmpty) return [];
-    try {
-      final uri = Uri.parse('$_baseUrl/catalogo').replace(queryParameters: {'search': query});
-      final res = await _dio.get<String>(uri.toString(), options: Options(responseType: ResponseType.plain));
-      
-      final document = html_parser.parse(res.data ?? '');
-      final articles = document.querySelectorAll('article.group\\/item');
-      final out = <AnimeResult>[];
-      
-      for (final article in articles) {
-        final link = article.querySelector('a[href^="/media/"]');
-        if (link == null) continue;
-        final href = link.attributes['href'] ?? '';
-        final h3 = article.querySelector('h3');
-        final titulo = h3?.text.trim() ?? '';
-        final img = article.querySelector('img[src*="/covers/"]');
-        final imagen = img?.attributes['src'] ?? '';
-        
-        if (titulo.isNotEmpty && href.isNotEmpty) {
-          out.add(AnimeResult(
-            nombre: titulo,
-            url: '$_baseUrl$href',
-            imagen: imagen,
-          ));
-        }
-      }
-      return out;
-    } catch (_) {
-      return [];
-    }
-  }
-
-  // ----------------------------------------------------------
-  // 2. DETALLE (Por JSON corregido)
-  // ----------------------------------------------------------
-  Future<AnimeDetail> getAnime(String slug) async {
-    final cleanSlug = _extractSlug(slug);
-    final res = await _dio.get<String>('$_baseUrl/media/$cleanSlug', options: Options(responseType: ResponseType.plain));
-    final json = _extractSveltekitData(res.data ?? '');
-    if (json == null) throw Exception('No se pudo extraer JSON de $cleanSlug');
-
-    final media = json['media'] as Map<String, dynamic>? ?? {};
-    final episodes = <Episode>[];
-    final eps = media['episodes'] as List? ?? [];
-    for (final e in eps) {
-      final num = e['number'] as int? ?? 0;
-      episodes.add(Episode(numero: num, url: '$_baseUrl/media/$cleanSlug/$num', titulo: 'Episodio $num'));
-    }
-    episodes.sort((a, b) => a.numero.compareTo(b.numero));
-
-    final genres = <String>[];
-    final g = media['genres'] as List? ?? [];
-    for (final genre in g) {
-      genres.add(genre['name'] as String? ?? '');
-    }
-
-    return AnimeDetail(
-      titulo: media['title'] as String? ?? '',
-      sinopsis: media['synopsis'] as String? ?? '',
-      imagen: _coverUrl(media['id']),
-      estado: _mapStatus(media['status']),
-      generos: genres,
-      episodios: episodes,
-    );
-  }
-
-  // ----------------------------------------------------------
-  // 3. SERVIDORES (Por JSON corregido)
-  // ----------------------------------------------------------
-  Future<List<VideoServer>> getServers(String slug, int numero) async {
-    final cleanSlug = _extractSlug(slug);
-    final res = await _dio.get<String>('$_baseUrl/media/$cleanSlug/$numero', options: Options(responseType: ResponseType.plain));
-    final json = _extractSveltekitData(res.data ?? '');
-    if (json == null) return [];
-
-    final embeds = json['embeds'] as Map<String, dynamic>? ?? {};
-    final servers = <VideoServer>[];
-    final lang = embeds.containsKey('SUB') ? 'SUB' : 'DUB';
-    final list = (embeds[lang] as List?) ?? [];
-
-    for (final e in list) {
-      final server = (e['server'] as String?)?.trim() ?? '';
-      final url = e['url'] as String? ?? '';
-      if (url.isEmpty || server.isEmpty) continue;
-      servers.add(VideoServer(nombre: server, url: url));
-    }
-    return servers;
-  }
-
-  // ----------------------------------------------------------
-  // 4. EPISODIOS RECIENTES (HTML)
-  // ----------------------------------------------------------
-  Future<List<RecentEpisode>> getLatestEpisodes() async {
-    final res = await _dio.get<String>('$_baseUrl/hub', options: Options(responseType: ResponseType.plain));
-    final doc = html_parser.parse(res.data ?? '');
-    final out = <RecentEpisode>[];
-
-    for (final article in doc.querySelectorAll('article.group\\/item')) {
-      final link = article.querySelector('a[href^="/media/"]');
-      if (link == null) continue;
-      final href = link.attributes['href'] ?? '';
-      final img = article.querySelector('img[src*="/thumbnails/"]');
-      final imagen = img?.attributes['src'] ?? '';
-      final titleDiv = article.querySelector('div.text-2xs');
-      final titulo = titleDiv?.text.trim() ?? '';
-      final fechaSpan = article.querySelector('span.from-soft');
-      final fecha = fechaSpan?.text.trim() ?? '';
-
-      if (titulo.isNotEmpty && href.isNotEmpty) {
-        out.add(RecentEpisode(titulo: titulo, url: '$_baseUrl$href', imagen: imagen, fecha: fecha));
-      }
-    }
-    return out;
-  }
-
-  // ----------------------------------------------------------
-  // 5. SERIES RECIENTES (HTML)
-  // ----------------------------------------------------------
-  Future<List<RecentSerie>> getRecentSeries() async {
-    final res = await _dio.get<String>('$_baseUrl/hub', options: Options(responseType: ResponseType.plain));
-    final doc = html_parser.parse(res.data ?? '');
-    final out = <RecentSerie>[];
-
-    for (final article in doc.querySelectorAll('article')) {
-      final h1 = article.querySelector('h1');
-      if (h1 == null) continue;
-      final link = article.querySelector('a[href^="/media/"]');
-      if (link == null) continue;
-      final href = link.attributes['href'] ?? '';
-      final img = article.querySelector('img[src*="/backdrops/"]');
-      final imagen = img?.attributes['src'] ?? '';
-
-      out.add(RecentSerie(titulo: h1.text.trim(), url: '$_baseUrl$href', imagen: imagen));
-    }
-    return out;
-  }
-
-  // ----------------------------------------------------------
-  // 6. EN EMISIÓN (Por JSON corregido)
-  // ----------------------------------------------------------
-  Future<List<AiringAnime>> getAiringAnimes({int page = 1}) async {
-    final uri = Uri.parse('$_baseUrl/catalogo').replace(queryParameters: {'status': '2', if (page > 1) 'page': page.toString()});
-    final res = await _dio.get<String>(uri.toString(), options: Options(responseType: ResponseType.plain));
-    final json = _extractSveltekitData(res.data ?? '');
-    if (json == null) return [];
-
-    final results = json['results'] as List? ?? [];
-    return results.map((e) {
-      final slug = e['slug'] as String? ?? '';
-      final cat = e['category'] as Map<String, dynamic>?;
-      return AiringAnime(
-        titulo: e['title'] as String? ?? '',
-        url: '$_baseUrl/media/$slug',
-        imagen: _coverUrl(e['id']),
-        tipo: cat?['name'] as String? ?? '',
-        anio: '',
-      );
-    }).toList();
-  }
-
-  // ----------------------------------------------------------
-  // 7. FILTROS (Por JSON corregido)
-  // ----------------------------------------------------------
-  Future<List<FilterAnime>> getAnimesByFilter({
-    String genero = 'false',
-    String fecha = 'false',
-    String letra = 'false',
-    String categoria = 'false',
-    int page = 1,
-  }) async {
-    final uri = Uri.parse('$_baseUrl/catalogo').replace(queryParameters: {
-      if (genero != 'false') 'genre': genero,
-      if (fecha != 'false') 'minYear': fecha,
-      if (fecha != 'false') 'maxYear': fecha,
-      if (letra != 'false') 'letter': letra,
-      if (categoria != 'false') 'category': categoria,
-      if (page > 1) 'page': page.toString(),
-    });
-    final res = await _dio.get<String>(uri.toString(), options: Options(responseType: ResponseType.plain));
-    final json = _extractSveltekitData(res.data ?? '');
-    if (json == null) return [];
-
-    final results = json['results'] as List? ?? [];
-    return results.map((e) {
-      final slug = e['slug'] as String? ?? '';
-      final cat = e['category'] as Map<String, dynamic>?;
-      return FilterAnime(
-        titulo: e['title'] as String? ?? '',
-        url: '$_baseUrl/media/$slug',
-        imagen: _coverUrl(e['id']),
-        tipo: cat?['name'] as String? ?? '',
-        anio: '',
-      );
-    }).toList();
-  }
+  print('\n--- PRUEBAS TERMINADAS ---');
 }
