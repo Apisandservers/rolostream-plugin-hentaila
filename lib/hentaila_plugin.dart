@@ -1,0 +1,293 @@
+import 'dart:convert';
+import 'package:dio/dio.dart';
+import 'package:cookie_jar/cookie_jar.dart';
+import 'package:dio_cookie_manager/dio_cookie_manager.dart';
+import 'package:html/parser.dart' as html_parser;
+
+// ============================================================
+// MODELOS
+// ============================================================
+
+class AnimeResult {
+  final String nombre, url, imagen;
+  AnimeResult({required this.nombre, required this.url, required this.imagen});
+}
+
+class Episode {
+  final int numero;
+  final String url, titulo;
+  Episode({required this.numero, required this.url, required this.titulo});
+}
+
+class AnimeDetail {
+  final String titulo, sinopsis, imagen, estado;
+  final List<String> generos;
+  final List<Episode> episodios;
+  AnimeDetail({
+    required this.titulo, required this.sinopsis, required this.imagen,
+    required this.estado, required this.generos, required this.episodios,
+  });
+}
+
+class VideoServer {
+  final String nombre, url;
+  VideoServer({required this.nombre, required this.url});
+}
+
+class RecentEpisode {
+  final String titulo, url, imagen, fecha;
+  RecentEpisode({required this.titulo, required this.url, required this.imagen, required this.fecha});
+}
+
+class RecentSerie {
+  final String titulo, url, imagen;
+  RecentSerie({required this.titulo, required this.url, required this.imagen});
+}
+
+class AiringAnime {
+  final String titulo, url, imagen, tipo, anio;
+  AiringAnime({required this.titulo, required this.url, required this.imagen, required this.tipo, required this.anio});
+}
+
+class FilterAnime {
+  final String titulo, url, imagen, tipo, anio;
+  FilterAnime({required this.titulo, required this.url, required this.imagen, required this.tipo, required this.anio});
+}
+
+// ============================================================
+// PLUGIN
+// ============================================================
+
+class HentailaPlugin {
+  static const String _baseUrl = 'https://hentaila.com';
+  static const String _cdnUrl = 'https://cdn.hentaila.com';
+  static const String _userAgent =
+      'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 '
+      '(KHTML, like Gecko) Chrome/156.0.0.0 Safari/537.36';
+
+  late final Dio _dio;
+  late final CookieJar _cookieJar;
+
+  HentailaPlugin() {
+    _cookieJar = CookieJar();
+    _dio = Dio(BaseOptions(
+      headers: {
+        'User-Agent': _userAgent,
+        'Accept-Language': 'es-ES,es;q=0.9,en;q=0.8',
+        'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+      },
+      followRedirects: true,
+      validateStatus: (s) => s != null && s < 500,
+    ));
+    _dio.interceptors.add(CookieManager(_cookieJar));
+  }
+
+  Map<String, dynamic>? _extractSveltekitData(String html) {
+    final match = RegExp(
+      r'data:\s*\[null,([\s\S]*?)\],\s*form:',
+    ).firstMatch(html);
+    if (match == null) return null;
+    try {
+      final raw = '[null,${match.group(1)}]';
+      final decoded = jsonDecode(raw) as List;
+      for (var i = decoded.length - 1; i >= 0; i--) {
+        final item = decoded[i];
+        if (item is Map && item['type'] == 'data' && item['data'] is Map) {
+          return item['data'] as Map<String, dynamic>;
+        }
+      }
+    } catch (_) {}
+    return null;
+  }
+
+  String _coverUrl(dynamic id) {
+    if (id == null) return '';
+    final s = id.toString();
+    return s.isEmpty ? '' : '$_cdnUrl/covers/$s.jpg';
+  }
+
+  String _mapStatus(dynamic status) {
+    switch (status) {
+      case 1: return 'Finalizado';
+      case 2: return 'En emisión';
+      case 3: return 'Próximamente';
+      default: return '';
+    }
+  }
+
+  String _extractSlug(String input) {
+    if (input.startsWith('http')) {
+      final segs = Uri.parse(input).pathSegments.where((s) => s.isNotEmpty).toList();
+      if (segs.length >= 2 && segs[0] == 'media') return segs[1];
+      return segs.isEmpty ? input : segs.last;
+    }
+    return input.split('/').first;
+  }
+
+  Future<List<AnimeResult>> search(String query) async {
+    if (query.trim().isEmpty) return [];
+    try {
+      final uri = Uri.parse('$_baseUrl/catalogo').replace(queryParameters: {'search': query});
+      final res = await _dio.get<String>(uri.toString(), options: Options(responseType: ResponseType.plain));
+      final json = _extractSveltekitData(res.data ?? '');
+      if (json == null) return [];
+      final results = json['results'] as List? ?? [];
+      return results.map((e) {
+        final slug = e['slug'] as String? ?? '';
+        return AnimeResult(
+          nombre: e['title'] as String? ?? '',
+          url: '$_baseUrl/media/$slug',
+          imagen: _coverUrl(e['id']),
+        );
+      }).toList();
+    } catch (_) {
+      return [];
+    }
+  }
+
+  Future<AnimeDetail> getAnime(String slug) async {
+    final cleanSlug = _extractSlug(slug);
+    final res = await _dio.get<String>('$_baseUrl/media/$cleanSlug', options: Options(responseType: ResponseType.plain));
+    final json = _extractSveltekitData(res.data ?? '');
+    if (json == null) throw Exception('No se pudo extraer JSON de $cleanSlug');
+
+    final media = json['media'] as Map<String, dynamic>? ?? {};
+    final episodes = <Episode>[];
+    final eps = media['episodes'] as List? ?? [];
+    for (final e in eps) {
+      final num = e['number'] as int? ?? 0;
+      episodes.add(Episode(numero: num, url: '$_baseUrl/media/$cleanSlug/$num', titulo: 'Episodio $num'));
+    }
+    episodes.sort((a, b) => a.numero.compareTo(b.numero));
+
+    final genres = <String>[];
+    final g = media['genres'] as List? ?? [];
+    for (final genre in g) {
+      genres.add(genre['name'] as String? ?? '');
+    }
+
+    return AnimeDetail(
+      titulo: media['title'] as String? ?? '',
+      sinopsis: media['synopsis'] as String? ?? '',
+      imagen: _coverUrl(media['id']),
+      estado: _mapStatus(media['status']),
+      generos: genres,
+      episodios: episodes,
+    );
+  }
+
+  Future<List<VideoServer>> getServers(String slug, int numero) async {
+    final cleanSlug = _extractSlug(slug);
+    final res = await _dio.get<String>('$_baseUrl/media/$cleanSlug/$numero', options: Options(responseType: ResponseType.plain));
+    final json = _extractSveltekitData(res.data ?? '');
+    if (json == null) return [];
+
+    final embeds = json['embeds'] as Map<String, dynamic>? ?? {};
+    final servers = <VideoServer>[];
+    final lang = embeds.containsKey('SUB') ? 'SUB' : 'DUB';
+    final list = (embeds[lang] as List?) ?? [];
+
+    for (final e in list) {
+      final server = (e['server'] as String?)?.trim() ?? '';
+      final url = e['url'] as String? ?? '';
+      if (url.isEmpty || server.isEmpty) continue;
+      servers.add(VideoServer(nombre: server, url: url));
+    }
+    return servers;
+  }
+
+  Future<List<RecentEpisode>> getLatestEpisodes() async {
+    final res = await _dio.get<String>('$_baseUrl/hub', options: Options(responseType: ResponseType.plain));
+    final doc = html_parser.parse(res.data ?? '');
+    final out = <RecentEpisode>[];
+
+    for (final article in doc.querySelectorAll('article.group\\/item')) {
+      final link = article.querySelector('a[href^="/media/"]');
+      if (link == null) continue;
+      final href = link.attributes['href'] ?? '';
+      final img = article.querySelector('img[src*="/thumbnails/"]');
+      final imagen = img?.attributes['src'] ?? '';
+      final titleDiv = article.querySelector('div.text-2xs');
+      final titulo = titleDiv?.text.trim() ?? '';
+      final fechaSpan = article.querySelector('span.from-soft');
+      final fecha = fechaSpan?.text.trim() ?? '';
+
+      if (titulo.isNotEmpty && href.isNotEmpty) {
+        out.add(RecentEpisode(titulo: titulo, url: '$_baseUrl$href', imagen: imagen, fecha: fecha));
+      }
+    }
+    return out;
+  }
+
+  Future<List<RecentSerie>> getRecentSeries() async {
+    final res = await _dio.get<String>('$_baseUrl/hub', options: Options(responseType: ResponseType.plain));
+    final doc = html_parser.parse(res.data ?? '');
+    final out = <RecentSerie>[];
+
+    for (final article in doc.querySelectorAll('article')) {
+      final h1 = article.querySelector('h1');
+      if (h1 == null) continue;
+      final link = article.querySelector('a[href^="/media/"]');
+      if (link == null) continue;
+      final href = link.attributes['href'] ?? '';
+      final img = article.querySelector('img[src*="/backdrops/"]');
+      final imagen = img?.attributes['src'] ?? '';
+
+      out.add(RecentSerie(titulo: h1.text.trim(), url: '$_baseUrl$href', imagen: imagen));
+    }
+    return out;
+  }
+
+  Future<List<AiringAnime>> getAiringAnimes({int page = 1}) async {
+    final uri = Uri.parse('$_baseUrl/catalogo').replace(queryParameters: {'status': '2', if (page > 1) 'page': page.toString()});
+    final res = await _dio.get<String>(uri.toString(), options: Options(responseType: ResponseType.plain));
+    final json = _extractSveltekitData(res.data ?? '');
+    if (json == null) return [];
+
+    final results = json['results'] as List? ?? [];
+    return results.map((e) {
+      final slug = e['slug'] as String? ?? '';
+      final cat = e['category'] as Map<String, dynamic>?;
+      return AiringAnime(
+        titulo: e['title'] as String? ?? '',
+        url: '$_baseUrl/media/$slug',
+        imagen: _coverUrl(e['id']),
+        tipo: cat?['name'] as String? ?? '',
+        anio: '',
+      );
+    }).toList();
+  }
+
+  Future<List<FilterAnime>> getAnimesByFilter({
+    String genero = 'false',
+    String fecha = 'false',
+    String letra = 'false',
+    String categoria = 'false',
+    int page = 1,
+  }) async {
+    final uri = Uri.parse('$_baseUrl/catalogo').replace(queryParameters: {
+      if (genero != 'false') 'genre': genero,
+      if (fecha != 'false') 'minYear': fecha,
+      if (fecha != 'false') 'maxYear': fecha,
+      if (letra != 'false') 'letter': letra,
+      if (categoria != 'false') 'category': categoria,
+      if (page > 1) 'page': page.toString(),
+    });
+    final res = await _dio.get<String>(uri.toString(), options: Options(responseType: ResponseType.plain));
+    final json = _extractSveltekitData(res.data ?? '');
+    if (json == null) return [];
+
+    final results = json['results'] as List? ?? [];
+    return results.map((e) {
+      final slug = e['slug'] as String? ?? '';
+      final cat = e['category'] as Map<String, dynamic>?;
+      return FilterAnime(
+        titulo: e['title'] as String? ?? '',
+        url: '$_baseUrl/media/$slug',
+        imagen: _coverUrl(e['id']),
+        tipo: cat?['name'] as String? ?? '',
+        anio: '',
+      );
+    }).toList();
+  }
+}
