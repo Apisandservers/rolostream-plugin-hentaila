@@ -235,7 +235,7 @@ class HentailaPlugin {
   // ----------------------------------------------------------
   // 3. SERVIDORES (Por JSON corregido)
   // ----------------------------------------------------------
-  Future<List<VideoServer>> getServers(String slug, int numero) async {
+    Future<List<VideoServer>> getServers(String slug, int numero) async {
     final cleanSlug = _extractSlug(slug);
     final res = await _dio.get<String>('$_baseUrl/media/$cleanSlug/$numero', options: Options(responseType: ResponseType.plain));
     final json = _extractSveltekitData(res.data ?? '');
@@ -248,8 +248,17 @@ class HentailaPlugin {
 
     for (final e in list) {
       final server = (e['server'] as String?)?.trim() ?? '';
-      final url = e['url'] as String? ?? '';
+      String url = e['url'] as String? ?? '';
       if (url.isEmpty || server.isEmpty) continue;
+
+      // 🔥 ARREGLAR EL ENLACE DE VIP
+      if (server.toLowerCase() == 'vip' && url.contains('cdn.dotanborito.net/play/')) {
+        final id = url.split('/').last; // Extraemos el hash de 32 caracteres
+        if (id.length == 32) {
+          url = 'https://cdn.dotanborito.net/m3u8/$id'; // Armamos el enlace directo
+        }
+      }
+
       servers.add(VideoServer(nombre: server, url: url));
     }
     return servers;
